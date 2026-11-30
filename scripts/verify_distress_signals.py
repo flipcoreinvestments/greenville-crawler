@@ -75,6 +75,27 @@ import code_enforcement_ingest as ce
 import probate_ingest as pb
 
 PROBATE_REQUEST_DELAY_SECONDS = 0.4
+# 2026-11-30 (Morbius): PropStream-only tags have no county page to re-check, so
+# they used to land in "unverifiable". propstream_import.py already removes the
+# tag when a lead drops off the newest export and expires a whole list that is
+# over 60 days old, so the check here is: the lead's own PropStream file date is
+# still inside that window. These count as live-by-export, never as county-verified.
+PROPSTREAM_TAGS = ("pre_probate", "pre_foreclosure", "involuntary_lien", "failed_listing")
+PROPSTREAM_STALE_DAYS = 60
+
+
+def propstream_tag_state(raw, tag, today=None):
+    """'live' (newest export still inside the window), 'stale' (file too old),
+    or None (no PropStream record on the lead, so it can't be checked)."""
+    rec = (raw or {}).get(f"propstream_{tag}")
+    if not isinstance(rec, dict) or not rec.get("file_date"):
+        return None
+    try:
+        fdate = date.fromisoformat(str(rec["file_date"])[:10])
+    except ValueError:
+        return None
+    today = today or date.today()
+    return "live" if (today - fdate).days <= PROPSTREAM_STALE_DAYS else "stale"
 from lead_common import address_core as ts_core  # noqa: E402
 SELF_VERIFYING_TAGS = {"out_of_state_land"}  # owner-profile facts are columns now, not tags
 
@@ -332,6 +353,15 @@ def main():
                     live_tags.append(tag)
                 else:
                     stale_tags.append(tag)
+
+            elif tag in PROPSTREAM_TAGS:
+                state = propstream_tag_state(raw, tag)
+                if state == "live":
+                    live_tags.append(tag)
+                elif state == "stale":
+                    stale_tags.append(tag)
+                else:
+                    unverifiable_tags.append(tag)
 
             elif tag == "probate":
                 cn = (raw.get("probate") or {}).get("case_number")
