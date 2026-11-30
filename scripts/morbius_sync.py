@@ -1812,6 +1812,10 @@ def main():
             dead.append((lid, m["ghl_contact_id"], "dead lead: no longer on any list / resolved / sold"))
         elif not_worked(lead):
             dead.append((lid, m["ghl_contact_id"], "mobile/manufactured home: not worked (kept in master list)"))
+        elif lead.get("distress_verified_at") and lead.get("distress_all_live") is not True:
+            # 2026-11-30 (Tala, TOP RULE): no lead in GHL she shouldn't call or whose info can't be
+            # verified. Checked and not fully live (stale OR unverifiable) = backed up, then removed.
+            dead.append((lid, m["ghl_contact_id"], "failed live verification (stale or unverifiable): Tala's no-bad-lead rule"))
     tagged, status = api.tagged_delete()
     if status != 200:
         print(f"Could not search for 'delete' tags (HTTP {status}); dead-lead deletes still checked.")
