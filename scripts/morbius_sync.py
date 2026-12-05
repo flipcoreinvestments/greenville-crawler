@@ -19,8 +19,9 @@ Rules (Tala, 2026-11-07):
     probate lead the phone is the Personal Representative's.
   - every crawler contact carries the tag "crawler"; heat tags warm (30+ days on
     the list), hot (60+), very hot (90+); "re-added" when a deleted lead returns.
-  - only phones checked clean against the Do Not Call registry (< 31 days old)
-    and never reported wrong are used; the first clean phone is the primary.
+  - 2026-12-05 (Tala): NO Do Not Call scrub and no area-code limit. Only litigators, bad numbers
+    (leads.bad_phones / phone_bad_numbers) and never-call numbers are dropped; the first good phone is
+    the primary. A card is never deleted for its phone status.
   - her edits win: a field she changed in GHL is never overwritten.
   - a contact she has worked (pipeline card past "New", or any note) is never
     deleted for being dead -- only her own "delete" tag removes it.
@@ -83,6 +84,111 @@ NOT_WORKED = _re.compile(r"\bMH\b|mobile|manufactur", _re.I)
 
 def not_worked(lead):
     return bool(NOT_WORKED.search(lead.get("land_use") or ""))
+
+
+# ------------------------------------------------------------------ 2026-12-05 sync fixes (Tala, via Jarvis)
+# 1. NO DNC scrub for seller lists: numbers are dropped only when they are TCPA litigators
+#    (leads.litigator, handled by good_phones), marked bad (leads.bad_phones / phone_bad_numbers),
+#    or on the never-call list (phone_suppression). The National DNC registry and the area-code
+#    coverage of the registry copy no longer decide anything (no area-code limit).
+# 2. A card is never deleted because of its phone status (DNC-only, all numbers bad ...).
+# 3. A note dated before a number was added to the card is ignored when marking numbers bad.
+# 4. Leads on the never-recreate list are never created, re-added, re-tagged or mailed.
+NEVER_RECREATE_LEAD_IDS = {
+    "03e49aca-2fc3-4a82-90eb-c3d5e54ecefe",  # Yvette Such
+    "462ffb3a-6651-4bb4-b037-0314a16287a5",  # James Burnside
+    "7683ef02-df75-4d5f-9196-8b4e8ebaa137",  # Maria Justo
+    "3a74f055-e327-40a8-a5cd-c6862ceebf82",  # Winfred Ashmore
+    "6428745e-abdc-4cef-bed8-027d326ac997",  # Trina Burton
+    "dfa38a06-12ab-4ee8-8973-87af66c45709",  # Trina Burton (duplicate)
+    "233c4f13-972d-401a-a6ce-b56553923342",  # Frances Rogers
+    "b1fe9fe5-0da9-4885-90ea-f0e0a9325a91",  # Jimmie Hannon
+    "13644dba-5853-477c-b923-54248c99ad7f",  # James Berry
+    "a50587d7-9ffb-4ee8-82c0-aad545b84da8",  # Mary Sheltra
+    "d5edbf75-c6bb-49c5-945d-87ce8e7ca8cd",  # Melissa Heflin
+    "aee4584a-87ec-405e-9184-9de3218d00dd",  # Stacy Dean
+    "2f9facc4-e3b9-4c40-a1e8-71157fe20ad5",  # Gladys Hawthorne
+    "42966f93-4b15-4f96-84ea-a247e8535b91",  # Mitzi Goolsby
+    "c4582287-0605-4ca4-b798-d456219ceb4d",  # Frankie Tollison
+    "935987a2-e28b-4a5f-9b2d-d61a505fe051",  # Judith Green
+    "2f92eadf-3805-4c70-96d7-8c747f5ffac9",  # Christopher Williams
+    "9e2648ca-49e5-49b8-b260-ca9b0898e918",  # Ghazi Farhan
+}
+
+
+def never_recreate_ids(extra=()):
+    """The hard-coded never-recreate list plus any ids added later (leads whose lead_status is 'dead')."""
+    return {str(x) for x in NEVER_RECREATE_LEAD_IDS} | {str(x) for x in extra}
+
+
+class AllowAll(dict):
+    """Stand-in for the old Do Not Call 'clean' map. Every number is callable except those in
+    `blocked` (never-call list, marked-bad list). Missing numbers are callable too (no scrub)."""
+
+    def __init__(self, blocked=()):
+        super().__init__()
+        self.blocked = set(blocked)
+
+    def get(self, p, default=None):
+        return bool(p) and p not in self.blocked
+
+    def __getitem__(self, p):
+        return self.get(p)
+
+    def __contains__(self, p):
+        return bool(p)
+
+
+def parse_dt(v):
+    """GHL / Postgres timestamp (ISO string, datetime or epoch ms) -> aware UTC datetime, or None."""
+    if v is None or v == "":
+        return None
+    try:
+        if isinstance(v, datetime):
+            d = v
+        elif isinstance(v, (int, float)):
+            d = datetime.fromtimestamp(v / 1000 if v > 1e11 else v, tz=timezone.utc)
+        else:
+            d = datetime.fromisoformat(str(v).strip().replace("Z", "+00:00"))
+    except (ValueError, OSError, OverflowError):
+        return None
+    return d if d.tzinfo else d.replace(tzinfo=timezone.utc)
+
+
+def number_add_dates(card, base):
+    """{digits: datetime} -- when each number on the card counts as added. `base` is the card's last
+    sync touch (morbius_contacts.updated_at, else created_at): anything older was already read by
+    an earlier run, so old notes never apply to a number that arrived since (Dec 4 Waslin bug)."""
+    b = parse_dt(base)
+    return {n: b for n in card.values() if n}
+
+
+def dated_bad_numbers(contact, cf, notes, added):
+    """pg.bad_numbers() that ignores every note dated before the number it would mark bad was added.
+    Her Call Result / Call Outcome / Working Numbers fields are current-state, so they always count.
+    added: {digits: datetime or None}. A note with no readable date still counts."""
+    res = pg.bad_numbers(contact, cf, [])
+    bad, reasons, wrong = set(res["bad"]), list(res["reasons"]), bool(res["wrong_person"])
+    skipped = 0
+    for n in notes or []:
+        one = pg.bad_numbers(contact, cf, [n])
+        hit = set(one["bad"]) - set(res["bad"])
+        nd = parse_dt(n.get("dateAdded") or n.get("createdAt") or n.get("date_added"))
+        keep = {p for p in hit if nd is None or added.get(p) is None or nd >= added[p]}
+        skipped += len(hit) - len(keep)
+        if not keep:
+            continue
+        bad |= keep
+        wrong = wrong or bool(one["wrong_person"])
+        reasons += [r_ for r_ in one["reasons"] if r_.startswith("note:")]
+    nums = pg.card_numbers(contact, cf)
+    working_raw = cf.get("working numbers") or []
+    if isinstance(working_raw, str):
+        working_raw = [w for w in _re.split(r"[,;]", working_raw) if w.strip()]
+    working = {nums.get(w.strip().title()) for w in working_raw} - {None, ""}
+    bad -= working
+    all_bad = bool(nums) and set(nums.values()) <= bad
+    return dict(bad=bad, all_bad=all_bad, wrong_person=wrong, reasons=reasons, old_notes_ignored=skipped)
 # fields Morbius writes (her edits to these always win)
 TRACKED = ["firstName", "lastName", "phone", "address1", "city", "state", "postalCode"]
 
@@ -999,27 +1105,29 @@ def main():
     c_bk = len(BANKRUPT)
     print(f"Bankruptcy matches on file: {c_bk}")
     by_id = {str(r["id"]): r for r in rows}
-    ok = clean_phones(conn)
+    # 2026-12-05: never-recreate list = hard-coded ids + every lead already marked dead. A lead on it is
+    # never created, re-added, re-tagged, put on the mail list or traced, whatever its lead_status says now.
+    never_recreate = never_recreate_ids(str(r["id"]) for r in rows if r.get("lead_status") == "dead")
+    # 2026-12-05 (Tala): NO DNC scrub for seller lists, no area-code limit. Only the never-call list
+    # (phone_suppression) and the master bad-numbers list (phone_bad_numbers) block a number here;
+    # litigators are blocked per lead (leads.litigator -> good_phones). on_dnc stays empty on purpose so
+    # nothing below strips, holds or deletes anything for being on the National DNC registry.
+    on_dnc = set()
+    never_ = set()
     with conn.cursor() as cur:
-        cur.execute("select to_regclass('public.phone_dnc') is not null")
-        if cur.fetchone()[0]:
-            cur.execute("select phone from phone_dnc where on_dnc")
-            on_dnc = {x[0] for x in cur.fetchall()}
-        else:
-            on_dnc = set()
+        for tbl_ in ("phone_suppression", "phone_bad_numbers"):
+            cur.execute("select to_regclass(%s) is not null", (f"public.{tbl_}",))
+            if cur.fetchone()[0]:
+                cur.execute(f"select phone from {tbl_}")
+                never_ |= {x[0] for x in cur.fetchall()}
+    ok = AllowAll(never_)
     # 2026-11-12: phone details, litigator / deceased flags and call feedback live on the leads table
     with conn.cursor(cursor_factory=psycopg2.extras.RealDictCursor) as cur:
         cur.execute("""select id::text, phone_meta, litigator, trace_deceased, trace_history, bad_phones,
                               retrace_reason, reach_status, skiptrace_input from leads
                        where skiptrace_status = 'traced'""")
         extra = {x["id"]: x for x in cur.fetchall()}
-    # 2026-11-16 (Tala): "do not include any DNC numbers in any of the contacts" -- a number the skip
-    # trace itself flagged Do Not Call is treated as DNC too, even when the registry copy says clean.
-    for x in extra.values():
-        for p_, m_ in (x.get("phone_meta") or {}).items():
-            if isinstance(m_, dict) and m_.get("dnc"):
-                ok[p_] = False
-                on_dnc.add(p_)
+    # (2026-12-05: the skip trace's own DNC flag is no longer a reason to drop a number)
     for r in rows:
         x = extra.get(str(r["id"]))
         if x:
@@ -1080,7 +1188,11 @@ def main():
             # 2026-11-12: what her Call Result / Call Outcome / Working Numbers / notes say about the numbers
             id_name_ = {v: k for k, v in fields.items()}
             cf_ = {id_name_.get(fid, ""): val for fid, val in have_.items()}
-            s["numbers"] = pg.bad_numbers(contact, cf_, notes_)
+            # 2026-12-05: a note older than the number's add date never marks that number bad
+            s["numbers"] = dated_bad_numbers(contact, cf_, notes_,
+                                             number_add_dates(pg.card_numbers(contact, cf_),
+                                                              m.get("updated_at") or m.get("created_at")))
+            c["old_notes_ignored"] = c.get("old_notes_ignored", 0) + s["numbers"].get("old_notes_ignored", 0)
             s["card_numbers"] = set(pg.card_numbers(contact, cf_).values())
             # 2026-11-13 (Tala): she deletes bad numbers off the card by hand -- a number Morbius
             # wrote that's gone from the card is bad for good (never re-added in another slot)
@@ -1249,6 +1361,9 @@ def main():
     for lead in rows:
         lid = str(lead["id"])
         if lead.get("lead_status") or lead.get("skiptrace_status") != "traced" or not_worked(lead):
+            continue
+        if lid in never_recreate:
+            c["never_recreate_skipped"] = c.get("never_recreate_skipped", 0) + 1
             continue
         m = mapped.get(lid)
         # 2026-11-12 (Tala): litigators never go into GHL; one already there is removed below
@@ -1448,7 +1563,7 @@ def main():
     c.update(no_phone_added=0, no_phone_updated=0)
     for lead in rows:
         lid = str(lead["id"])
-        if (lead.get("lead_status") or lead.get("litigator") or not_worked(lead)
+        if (lead.get("lead_status") or lead.get("litigator") or not_worked(lead) or lid in never_recreate
                 or not (lead.get("skiptrace_status") == "failed" or mail_only(lead))):
             continue
         m = mapped.get(lid)
@@ -1562,9 +1677,8 @@ def main():
                     | listed_bad)
             remove = cc.remove_set(card, bad_, on_dnc, blocked)
             clean_on_card = [n for n in card.values() if n not in remove and n not in on_dnc]
-            if not clean_on_card and cc.national_dnc_only(good_phones(lead), on_dnc, s["dnc"], s["talked"]):
-                dnc_only_cards.append((s["lead_id"], cid))
-                continue
+            # 2026-12-05 (Tala): a card is never deleted for its phone status (national-DNC-only cards stay;
+            # on_dnc is empty anyway). dnc_only_cards stays empty.
             gg = good_graded(lead, bad_)
             if mail_only(lead):
                 # bad-number lead -> direct mail: every number comes off the card (they stay in our database)
@@ -1667,7 +1781,8 @@ def main():
     to_release = 0 if paused else max(0, earned - released)
     queue = []
     for lead in rows:
-        if lead.get("lead_status") or lead.get("skiptrace_status") in ("traced",) or not_worked(lead):
+        if (lead.get("lead_status") or lead.get("skiptrace_status") in ("traced",) or not_worked(lead)
+                or str(lead.get("id")) in never_recreate):
             continue
         if not (lead.get("list_count") or 0) or lead.get("is_duplicate"):
             continue
@@ -1833,11 +1948,7 @@ def main():
             continue
         seen.add(cid)
         to_delete.append((lid, cid, "litigator (BatchData): never in GHL -- Tala's rule", "deleted_litigator"))
-    for lid, cid in dnc_only_cards:
-        if cid in seen:
-            continue
-        seen.add(cid)
-        to_delete.append((lid, cid, cc.NATIONAL_DNC_REASON, "deleted_national_dnc"))
+    # 2026-12-05: no deletes for national-DNC-only cards (dnc_only_cards is always empty)
     for cid in tagged:
         if cid not in seen:
             to_delete.append((by_contact.get(cid), cid, "tagged delete by Tala", "deleted_tagged"))
