@@ -245,6 +245,33 @@ def check_probate_case_live(session, case_number):
     return not bool(closed)
 
 
+INSPECTION_DEPENDENT_TAGS = {"permit_expired", "insurance_damage"}
+
+
+def inspection_cache_has_recent_success(conn):
+    """Diagnostic only; do not change population, eligibility, or deletion fields."""
+    try:
+        with conn.cursor() as cur:
+            cur.execute("""
+                select exists(
+                    select 1 from permit_inspection_checks
+                    where found is true and coalesce(error, '') = ''
+                    and checked_at > now() - interval '7 days'
+                )
+            """)
+            return bool(cur.fetchone()[0])
+    except psycopg2.Error:
+        conn.rollback()
+        return None
+
+
+def verification_coverage_label(live_tags, unverifiable_tags):
+    """Summarize underlying evidence independently of the existing all-live flag."""
+    live = set(live_tags)
+    inspection_dependent = bool(live & INSPECTION_DEPENDENT_TAGS)
+    return bool(unverifiable_tags), inspection_dependent, inspection_dependent and live <= INSPECTION_DEPENDENT_TAGS
+
+
 def main():
     db_url = os.environ.get("DATABASE_URL")
     if not db_url:
@@ -271,10 +298,13 @@ def main():
     foreclosure_live = build_foreclosure_live_set(os.environ.get("SCRAPFLY_KEY"))
     print(f"  -> {'FAILED' if foreclosure_live is None else len(foreclosure_live)} live foreclosure case numbers")
 
-    print("Pulling live building permits (demolition/stalled/damage)...")
+    print("Pulling city permit records and applying cached inspections (demolition/stalled/damage)...")
     permits_live = build_permits_live_sets(conn)
     for k, v in permits_live.items():
-        print(f"  -> {k}: {'FAILED' if v is None else len(v)} live addresses")
+        print(f"  -> {k}: {'FAILED' if v is None else len(v)} candidate addresses under the existing classification")
+    recent_inspection = inspection_cache_has_recent_success(conn)
+    if recent_inspection is not True:
+        print("::warning::No recent successful permit inspection check could be confirmed; inspection-dependent matches are not verified current.")
 
     print("Pulling live code enforcement (unfit structures) list...")
     code_violation_live = build_code_violation_live_set()
@@ -288,6 +318,9 @@ def main():
         pass
 
     all_live = 0
+    all_live_with_unobserved_tags = 0
+    all_live_with_inspection_matches = 0
+    all_live_with_only_inspection_matches = 0
     any_stale = 0
     could_not_verify = 0
     stale_by_tag = {}
@@ -391,6 +424,10 @@ def main():
                 stale_by_tag[t] = stale_by_tag.get(t, 0) + 1
         elif checked_tags:
             all_live += 1
+            partial, inspection, inspection_only = verification_coverage_label(live_tags, unverifiable_tags)
+            all_live_with_unobserved_tags += int(partial)
+            all_live_with_inspection_matches += int(inspection)
+            all_live_with_only_inspection_matches += int(inspection_only)
         else:
             could_not_verify += 1
 
@@ -426,7 +463,10 @@ def main():
 
     print("=" * 60)
     print(f"DONE. {len(leads)} leads checked.")
-    print(f"  Fully live (every checkable tag confirmed still active): {all_live}")
+    print(f"  Marked all-live by existing rules (not independent source coverage): {all_live}")
+    print(f"    With one or more unverified tags: {all_live_with_unobserved_tags}")
+    print(f"    With inspection-dependent matches: {all_live_with_inspection_matches}")
+    print(f"    With only inspection-dependent matches: {all_live_with_only_inspection_matches}")
     print(f"  At least one stale tag (signal may already be resolved): {any_stale}")
     print(f"  No tag could be checked against a live source:           {could_not_verify}")
     if stale_by_tag:
