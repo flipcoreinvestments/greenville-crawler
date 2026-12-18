@@ -32,6 +32,7 @@ import sys
 import time
 from datetime import datetime, timedelta, timezone
 from zoneinfo import ZoneInfo
+from urllib.parse import urlsplit
 
 import psycopg2
 import psycopg2.extras
@@ -42,6 +43,23 @@ GA_PROPERTY = "563019976"
 GA_ID = "G-TZ8SMTF26B"
 CLARITY_ID = "z9m11hl4b4"
 GSC_SITES = ["sc-domain:unstuckhomes.com", "https://unstuckhomes.com/"]
+GSC_BASE = "https://www.googleapis.com/webmasters/v3"
+BING_BASE = "https://ssl.bing.com/webmaster/api.svc/json/"
+
+
+def same_site_root(url):
+    """Only this business's root property; never inspect another registered site."""
+    if not isinstance(url, str):
+        return False
+    try:
+        p = urlsplit(url)
+        return (p.scheme in ("https", "http") and p.hostname in ("unstuckhomes.com", "www.unstuckhomes.com")
+                and not p.username and not p.password and p.port is None
+                and p.path in ("", "/") and not p.query and not p.fragment)
+    except (ValueError, TypeError):
+        return False
+
+
 GHL_BASE = "https://services.leadconnectorhq.com"
 GHL_VERSION = "2021-07-28"
 ET = ZoneInfo("America/New_York")
@@ -317,8 +335,26 @@ def pull_gsc():
     end = TODAY - timedelta(days=3)          # Search Console runs ~2-3 days behind
     start7, start28 = end - timedelta(days=6), end - timedelta(days=27)
     last_err = None
-    for site in GSC_SITES:
-        base = "https://searchconsole.googleapis.com/webmasters/v3/sites/" + requests.utils.quote(site, safe="")
+    # The list endpoint identifies the actual property names available to the existing
+    # read-only service account; never grant permissions or use unrelated properties.
+    discovery_error = None
+    try:
+        entries = safe_get(GSC_BASE + "/sites", headers=h, label="gsc sites").get("siteEntry") or []
+    except SourceError as e:
+        # Listing itself can fail while direct access works. Preserve the original
+        # known-property fallback without widening scope or changing permissions.
+        discovery_error = e
+        candidates = list(GSC_SITES)
+    else:
+        candidates = [e.get("siteUrl") for e in entries if isinstance(e, dict)
+                      and e.get("permissionLevel") in ("siteOwner", "siteFullUser", "siteRestrictedUser")
+                      and (e.get("siteUrl") in GSC_SITES or same_site_root(e.get("siteUrl")))]
+        candidates = list(dict.fromkeys(candidates))
+        candidates.sort(key=lambda site: GSC_SITES.index(site) if site in GSC_SITES else len(GSC_SITES))
+        if not candidates:
+            raise SourceError("gsc no authorized Unstuck Homes property")
+    for site in candidates:
+        base = GSC_BASE + "/sites/" + requests.utils.quote(site, safe="")
         try:
             def q(body):
                 return safe_post(base + "/searchAnalytics/query", headers=h, body=body, label="gsc")
@@ -346,6 +382,8 @@ def pull_gsc():
             return m
         except SourceError as e:
             last_err = e
+    if discovery_error and last_err:
+        raise SourceError(f"{discovery_error}; {last_err}") from None
     raise last_err or SourceError("gsc no property")
 
 
@@ -359,14 +397,35 @@ def pull_bing():
     key = os.environ.get("BING_API_KEY")
     if not key:
         raise SourceError("BING_API_KEY secret missing")
-    base = "https://ssl.bing.com/webmaster/api.svc/json/"
+    base = BING_BASE
     p = {"siteUrl": SITE, "apikey": key}
-    traffic = safe_get(base + "GetRankAndTrafficStats", params=p, label="bing traffic").get("d") or []
+    try:
+        traffic = safe_get(base + "GetRankAndTrafficStats", params=p, label="bing traffic").get("d") or []
+    except SourceError as original_error:
+        if str(original_error) != "bing traffic HTTP 400":
+            raise
+        # Bing keys are per user; use the exact verified root URL returned by the API.
+        # Never log other sites, verification codes or the credential itself.
+        entries = safe_get(base + "GetUserSites", params={"apikey": key}, label="bing sites").get("d") or []
+        candidates = list(dict.fromkeys(e.get("Url") for e in entries
+                                        if isinstance(e, dict) and e.get("IsVerified") is True and same_site_root(e.get("Url"))))
+        if not candidates:
+            raise SourceError("bing no verified Unstuck Homes property") from None
+        # Prefer the canonical root, then the same host with slash/case differences,
+        # then a registered www/http variant. Do not retry the exact failed URL.
+        candidates.sort(key=lambda u: (u.rstrip("/").lower() != SITE.rstrip("/").lower(),
+                                       not u.lower().startswith("https://"), u))
+        alternate = next((u for u in candidates if u != SITE), None)
+        if alternate is None:
+            raise SourceError("bing traffic HTTP 400 for verified Unstuck Homes property") from None
+        p = {"siteUrl": alternate, "apikey": key}
+        traffic = safe_get(base + "GetRankAndTrafficStats", params=p, label="bing traffic (verified property)").get("d") or []
     cutoff7, cutoff28 = TODAY - timedelta(days=7), TODAY - timedelta(days=28)
     def sum_since(rows, cut):
         rs = [r for r in rows if (bing_date(r.get("Date")) or TODAY) >= cut]
         return {"clicks": sum(r.get("Clicks", 0) for r in rs), "impressions": sum(r.get("Impressions", 0) for r in rs)}
-    m = {"last_7d": sum_since(traffic, cutoff7), "last_28d": sum_since(traffic, cutoff28)}
+    m = {"last_7d": sum_since(traffic, cutoff7), "last_28d": sum_since(traffic, cutoff28),
+         "property": p["siteUrl"]}
     try:
         qs = safe_get(base + "GetQueryStats", params=p, label="bing queries").get("d") or []
         agg = {}
