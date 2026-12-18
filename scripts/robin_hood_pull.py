@@ -141,6 +141,64 @@ def ghl_paged(path, params, key, headers):
     return out
 
 
+
+def opportunity_source_group(value):
+    """Use the opportunity's own source, not the contact's first-touch source.
+
+    Source is free text. Only report known business labels; a nonempty unrecognized
+    value is distinct from a missing source and is never emitted as raw PII.
+    """
+    if not isinstance(value, str) or not value.strip():
+        return "unknown"
+    source = value.strip().lower().rstrip("/")
+    if source == "unknown":
+        return "unknown"
+    approved = {
+        "corporate-roadmap", "corporate-website", "crawler", "offer engine",
+        "driving for dollars", "supabase backlog (fallback)",
+        "unstuckhomes.com/contact", "unstuckhomes.com/roadmap",
+        "unstuckhomes.com/investors", "unstuckhomes.com/up-the-road",
+        "unstuckhomes.com/find-my-way-out",
+        "probate (flo rida skip trace)", "supabase crawler leads (probate)",
+        "supabase crawler leads (fallback)", "master in equity (greenville journal)",
+        "lis pendens (sc public index greenville)",
+    }
+    return source if source in approved else "other_recorded_source"
+
+
+def opportunity_attribution(opps, pipeline_names, now):
+    """Counts over fetched records only; keep old contact-level metrics unchanged."""
+    by_source, by_pipeline_source = {}, {}
+    missing_date, new_count = 0, 0
+    cutoff = now - timedelta(days=30)
+    for opp in opps:
+        created = parse_dt(opp.get("createdAt"))
+        if not created or created.tzinfo is None:
+            missing_date += 1
+            continue
+        if not cutoff < created <= now:
+            continue
+        new_count += 1
+        source = opportunity_source_group(opp.get("source"))
+        pipeline = pipeline_names.get(opp.get("pipelineId"), "unknown pipeline")
+        by_source[source] = by_source.get(source, 0) + 1
+        grouped = by_pipeline_source.setdefault(pipeline, {})
+        grouped[source] = grouped.get(source, 0) + 1
+    return {
+        "opportunities_new_30d_fetched": new_count,
+        "opportunities_new_by_source_30d": by_source,
+        "opportunities_new_by_pipeline_source_30d": by_pipeline_source,
+        "opportunity_attribution_scope": {
+            "basis": "opportunity.source; not contact.source",
+            "window": "rolling 30 days; fetched opportunities only",
+            "fetched_opportunities": len(opps),
+            "missing_or_invalid_created_at": missing_date,
+            "unknown_source": by_source.get("unknown", 0),
+            "other_recorded_source": by_source.get("other_recorded_source", 0),
+        },
+    }
+
+
 def pull_ghl():
     token, loc = os.environ.get("GHL_TOKEN"), os.environ.get("GHL_LOCATION_ID")
     if not token or not loc:
@@ -162,10 +220,12 @@ def pull_ghl():
     m["new_contacts_by_source_30d"] = src
 
     # Pipelines + opportunities
-    stages = {}
+    stages, pipeline_names = {}, {}
     try:
         pipes = safe_get(GHL_BASE + "/opportunities/pipelines", headers=h, params={"locationId": loc}, label="ghl pipelines")
         for p in pipes.get("pipelines") or []:
+            if p.get("id") and p.get("name"):
+                pipeline_names[p["id"]] = p["name"]
             for s in p.get("stages") or []:
                 stages[s.get("id")] = f"{p.get('name', '')} › {s.get('name', '')}"
     except SourceError as e:
@@ -196,6 +256,8 @@ def pull_ghl():
               "open_by_stage": by_stage, "going_cold": cold[:15], "going_cold_count": len(cold),
               "won_30d": won_30d, "won_value_30d": round(won_value_30d, 2),
               "opps_new_yesterday": sum(on_day(parse_dt(o.get("createdAt")), YESTERDAY) for o in opps)})
+
+    m.update(opportunity_attribution(opps, pipeline_names, NOW_ET))
 
     # Conversations
     try:
