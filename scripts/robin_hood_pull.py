@@ -199,7 +199,84 @@ def opportunity_attribution(opps, pipeline_names, now):
     }
 
 
-def pull_ghl():
+def crawler_provenance_candidates(opps, now):
+    """Collect transient ID pairs; never store an ID in the daily report."""
+    cutoff = now - timedelta(days=30)
+    seen_ids, repeated_ids, blank_ids, pairs = set(), set(), set(), {}
+    blank_without_id = 0
+    for opp in opps:
+        opp_id = opp.get("id")
+        has_id = isinstance(opp_id, str) and re.fullmatch(r"[A-Za-z0-9_-]{1,100}", opp_id)
+        if has_id:
+            if opp_id in seen_ids:
+                repeated_ids.add(opp_id)
+            seen_ids.add(opp_id)
+
+        created = parse_dt(opp.get("createdAt"))
+        source = opp.get("source")
+        if not created or created.tzinfo is None or not cutoff < created <= now:
+            continue
+        if source is not None and (not isinstance(source, str) or source.strip()):
+            continue
+        if not has_id:
+            blank_without_id += 1
+            continue
+
+        blank_ids.add(opp_id)
+        contact_id = opp.get("contactId")
+        if isinstance(contact_id, str) and re.fullmatch(r"[A-Za-z0-9_-]{1,100}", contact_id):
+            pairs[opp_id] = contact_id
+
+    return len(blank_ids), blank_without_id, {
+        opp_id: contact for opp_id, contact in pairs.items() if opp_id not in repeated_ids
+    }
+
+
+def crawler_provenance_metrics(conn, candidate_data):
+    """Report only exact provenance, separate from the native source metrics."""
+    blank_count, blank_without_id, pairs = candidate_data
+    matched, lookup = 0, "no_eligible_candidates"
+    if pairs:
+        try:
+            # This connection already exists for daily persistence. Limit the
+            # optional read so a missing table, lock or permission won't stop it.
+            with conn:
+                with conn.cursor() as cur:
+                    cur.execute("SET TRANSACTION READ ONLY")
+                    cur.execute("SET LOCAL statement_timeout = '2500ms'")
+                    cur.execute("""WITH candidate AS (
+                                       SELECT * FROM unnest(%s::text[], %s::text[])
+                                       AS ids(opportunity_id, contact_id)
+                                   ), exact AS (
+                                       SELECT c.opportunity_id
+                                       FROM candidate c
+                                       JOIN public.morbius_contacts m
+                                         ON m.opportunity_id = c.opportunity_id
+                                       GROUP BY c.opportunity_id
+                                       HAVING count(*) = 1
+                                          AND count(*) FILTER (WHERE m.deleted_at IS NULL
+                                              AND m.ghl_contact_id = c.contact_id) = 1
+                                   )
+                                   SELECT count(*) FROM exact""", (list(pairs), list(pairs.values())))
+                    matched = cur.fetchone()[0]
+            lookup = "checked"
+        except psycopg2.Error:
+            # Only a static status is saved, never the DB exception, IDs or SQL.
+            matched, lookup = 0, "unavailable"
+
+    return {
+        "basis": "one exact opportunity and contact ID on a single nondeleted crawler mapping row; native source unchanged",
+        "window": "rolling 30 days; fetched opportunities with blank native source only",
+        "lookup_status": lookup,
+        "blank_native_source_unique_ids": blank_count,
+        "blank_native_source_records_without_valid_id": blank_without_id,
+        "eligible_exact_id_pairs": len(pairs),
+        "matched_crawler": matched,
+        "remaining_unattributed_unique_ids": blank_count - matched,
+    }
+
+
+def pull_ghl(provenance=None):
     token, loc = os.environ.get("GHL_TOKEN"), os.environ.get("GHL_LOCATION_ID")
     if not token or not loc:
         raise SourceError("GHL_TOKEN / GHL_LOCATION_ID secret missing")
@@ -258,6 +335,8 @@ def pull_ghl():
               "opps_new_yesterday": sum(on_day(parse_dt(o.get("createdAt")), YESTERDAY) for o in opps)})
 
     m.update(opportunity_attribution(opps, pipeline_names, NOW_ET))
+    if provenance is not None:
+        provenance["candidate_data"] = crawler_provenance_candidates(opps, NOW_ET)
 
     # Conversations
     try:
@@ -624,10 +703,11 @@ SOURCES = [("site", pull_site), ("ghl", pull_ghl), ("ga4", pull_ga4), ("gsc", pu
 
 
 def main():
-    results = []
+    results, provenance = [], {}
     for name, fn in SOURCES:
         try:
-            metrics, ok, err = fn(), True, None
+            metrics = fn(provenance) if name == "ghl" else fn()
+            ok, err = True, None
         except SourceError as e:
             metrics, ok, err = None, False, str(e)
         except Exception as e:  # unexpected bug: log type only
@@ -642,6 +722,12 @@ def main():
     conn = psycopg2.connect(url)
     conn.autocommit = True
     ensure_table(conn)
+    if "candidate_data" in provenance:
+        for name, ok, metrics, err in results:
+            if name == "ghl" and ok:
+                metrics["opportunity_crawler_provenance_30d"] = crawler_provenance_metrics(
+                    conn, provenance["candidate_data"]
+                )
     with conn.cursor() as cur:
         for name, ok, metrics, err in results:
             cur.execute("""insert into robin_hood_daily (run_date, source, ok, metrics, error, pulled_at)
