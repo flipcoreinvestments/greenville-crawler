@@ -276,6 +276,42 @@ def crawler_provenance_metrics(conn, candidate_data):
     }
 
 
+def contact_creation_metrics(contacts, now, yesterday):
+    """Exclude dates that cannot establish when a contact was created."""
+    cutoff_7d = now - timedelta(days=7)
+    cutoff_30d = now - timedelta(days=30)
+    new_yesterday = new_7d = invalid_date = future_date = 0
+    by_source = {}
+    for contact in contacts:
+        raw = contact.get("dateAdded")
+        try:
+            created = None if isinstance(raw, bool) else parse_dt(raw)
+        except (ValueError, OverflowError, OSError):
+            created = None
+        if created is None or created.tzinfo is None:
+            invalid_date += 1
+            continue
+        if created > now:
+            future_date += 1
+            continue
+        new_yesterday += on_day(created, yesterday)
+        new_7d += cutoff_7d < created
+        if cutoff_30d < created:
+            value = contact.get("source")
+            source = value.strip().lower()[:40] if isinstance(value, str) and value.strip() else "unknown"
+            by_source[source] = by_source.get(source, 0) + 1
+    return {
+        "contacts_total": len(contacts),
+        "contacts_new_yesterday": new_yesterday,
+        "contacts_new_7d": new_7d,
+        "new_contacts_by_source_30d": by_source,
+        "contact_creation_date_quality": {
+            "missing_invalid_or_no_timezone": invalid_date,
+            "future": future_date,
+        },
+    }
+
+
 def pull_ghl(provenance=None):
     token, loc = os.environ.get("GHL_TOKEN"), os.environ.get("GHL_LOCATION_ID")
     if not token or not loc:
@@ -285,16 +321,7 @@ def pull_ghl(provenance=None):
 
     # Contacts
     contacts = ghl_paged("/contacts/", {"locationId": loc, "limit": 100}, "contacts", h)
-    m["contacts_total"] = len(contacts)
-    m["contacts_new_yesterday"] = sum(on_day(parse_dt(c.get("dateAdded")), YESTERDAY) for c in contacts)
-    week_ago = NOW_ET - timedelta(days=7)
-    m["contacts_new_7d"] = sum(1 for c in contacts if (parse_dt(c.get("dateAdded")) or week_ago) > week_ago)
-    src = {}
-    for c in contacts:
-        if (parse_dt(c.get("dateAdded")) or week_ago) > NOW_ET - timedelta(days=30):
-            s = (c.get("source") or "unknown").strip().lower()[:40]
-            src[s] = src.get(s, 0) + 1
-    m["new_contacts_by_source_30d"] = src
+    m.update(contact_creation_metrics(contacts, NOW_ET, YESTERDAY))
 
     # Pipelines + opportunities
     stages, pipeline_names = {}, {}
