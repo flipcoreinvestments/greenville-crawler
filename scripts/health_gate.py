@@ -77,6 +77,36 @@ def check(conn):
     return problems
 
 
+def readiness_caveats(conn):
+    """Report missing inputs without starting work or changing eligibility."""
+    dnc_note = permits_note = None
+    with conn.cursor() as cur:
+        cur.execute("""
+            select area_code
+            from dnc_registry_files f cross join lateral unnest(f.area_codes) as ar(area_code)
+            where area_code ~ '^[0-9]{3}$'
+            group by area_code
+            having not coalesce(max(f.uploaded_at) > now() - interval '31 days', false)
+            order by area_code
+        """)
+        stale = [row[0] for row in cur.fetchall()]
+        cur.execute("select exists(select 1 from dnc_registry_files where array_length(area_codes, 1) > 0)")
+        if not cur.fetchone()[0]:
+            dnc_note = "No Do Not Call registry files are recorded. Text eligibility is not established."
+        elif stale:
+            dnc_note = "Do Not Call registry files are stale for " + ", ".join(stale) + ". Existing texting holds stay in place."
+        cur.execute("""
+            select exists(
+                select 1 from permit_inspection_checks
+                where found is true and coalesce(error, '') = ''
+                and checked_at > now() - interval '7 days'
+            )
+        """)
+        if not cur.fetchone()[0]:
+            permits_note = "No successful city permit inspection checks in the last seven days; current inspection eligibility is unverified."
+    return [note for note in (dnc_note, permits_note) if note]
+
+
 def main():
     db_url = os.environ.get("DATABASE_URL")
     if not db_url:
@@ -85,6 +115,14 @@ def main():
     conn = psycopg2.connect(db_url)
     try:
         problems = check(conn)
+        caveats = []
+        if not problems:
+            try:
+                caveats = readiness_caveats(conn)
+            except psycopg2.Error:
+                # An ancillary read must not block the existing export workflow.
+                conn.rollback()
+                caveats = ["Do Not Call or permit readiness could not be verified."]
     finally:
         conn.close()
     if problems:
@@ -93,7 +131,10 @@ def main():
             print(f"::error::{p}")
             print(f"  - {p}")
         sys.exit(1)
-    print("SYSTEM HEALTH: all sources ran and the call lists are fresh.")
+    print("SYSTEM HEALTH: scheduled-source and call-list export freshness checks passed.")
+    for note in caveats:
+        print(f"::warning::{note}")
+    print("A current export is not proof of an eligible SMS or dialer queue.")
 
 
 if __name__ == "__main__":
