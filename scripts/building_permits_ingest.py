@@ -314,17 +314,70 @@ def _has_damage_language(row):
     return any(kw in text for kw in DAMAGE_KEYWORDS)
 
 
+INSPECTION_TAGS = ("insurance_damage", "permit_expired")
+
+
+def _inspection_candidate_addresses(rows, today):
+    cutoff = today - timedelta(days=STALE_DAYS)
+    return {normalize_address(p.get("STREETADDRESS")) for p in rows
+            if (p.get("BP_STATUS") or "").upper() == "IS"
+            and not (p.get("PERMIT_TYPE") or "").upper().startswith("DEM")
+            and _applic_date(p) and _applic_date(p) <= cutoff}
+
+
+def _usable_inspection_history(check, today):
+    if not isinstance(check, dict) or check.get("found") is not True:
+        return False
+    final = check.get("final_approved")
+    last = check.get("last_inspection")
+    if type(final) is not bool:
+        return False
+    if last is None:
+        return not final  # official lookup found the permit but no dated inspection
+    return type(last) is date and last <= today
+
+
+def inspection_coverage(rows, checks, as_of, today):
+    """Count candidate addresses where every required permit has current official proof."""
+    # Use the same candidate rule as the existing lookup and keep all
+    # non-demolition companion permits, including rows with a missing ID.
+    raw_candidates = _inspection_candidate_addresses(rows, today)
+    candidates = {addr.casefold() for addr in raw_candidates if addr}
+    unknown_address = any(not addr for addr in raw_candidates)
+    by_addr = {key: [] for key in candidates}
+    for p in rows:
+        addr = normalize_address(p.get("STREETADDRESS"))
+        key = addr.casefold() if addr else None
+        if key in by_addr and not (p.get("PERMIT_TYPE") or "").upper().startswith("DEM"):
+            by_addr[key].append(str(p.get("PERMIT_NUM") or "").strip())
+
+    cutoff = as_of - timedelta(days=pi.RECHECK_DAYS)
+
+    def fresh(permit_num):
+        if not permit_num:
+            return False
+        check = checks.get(permit_num)
+        if not _usable_inspection_history(check, today):
+            return False
+        checked = check.get("checked_at")
+        if not isinstance(checked, datetime) or checked.utcoffset() is None:
+            return False
+        if not cutoff <= checked <= as_of:
+            return False
+        last = check.get("last_inspection")
+        return last is None or last <= checked.astimezone(timezone.utc).date()
+
+    ready = {key for key, nums in by_addr.items() if nums and all(fresh(n) for n in nums)}
+    return ready, len(candidates) + int(unknown_address)
+
+
 def inspection_candidates(rows, today=None):
     """Open, non-demolition permits old enough that they COULD be stalled."""
     today = today or date.today()
-    cutoff = today - timedelta(days=STALE_DAYS)
     out = []
     # also check every other permit at those addresses, so a recent
     # inspection/final on a companion permit can clear the address
-    old_addrs = {normalize_address(p.get("STREETADDRESS")) for p in rows
-                 if (p.get("BP_STATUS") or "").upper() == "IS"
-                 and not (p.get("PERMIT_TYPE") or "").upper().startswith("DEM")
-                 and _applic_date(p) and _applic_date(p) <= cutoff}
+    old_addrs = _inspection_candidate_addresses(rows, today)
     for p in rows:
         if normalize_address(p.get("STREETADDRESS")) in old_addrs and p.get("PERMIT_NUM") \
                 and not (p.get("PERMIT_TYPE") or "").upper().startswith("DEM"):
@@ -438,13 +491,29 @@ def main():
             cur.execute("insert into pipeline_migrations (name) values ('2026_09_25_permits_need_inspection_proof')")
     conn.commit()
 
-    checks = {}
+    ready, candidate_count = set(), 0
     if fetched_ok:
-        candidates = inspection_candidates(rows)
+        today = date.today()
+        candidates = inspection_candidates(rows, today)
         print(f"  {len(candidates)} open permit(s) are old enough to need an inspection check")
         pi.run_checks(conn, candidates)
         checks = pi.load_checks(conn)
-    classified = classify_permits(rows, checks=checks) if fetched_ok else {t: {} for t in TAG_PRIORITY}
+        ready, candidate_count = inspection_coverage(
+            rows, checks, datetime.now(timezone.utc), today
+        )
+        # Keep usable historical checks for the existing activity override,
+        # but malformed/future dates must never reach the classifier.
+        history = {num: ck for num, ck in checks.items()
+                   if _usable_inspection_history(ck, today)}
+        classified = classify_permits(rows, today=today, checks=history)
+    else:
+        classified = {t: {} for t in TAG_PRIORITY}
+    complete = candidate_count > 0 and len(ready) == candidate_count
+    held = sum(addr.casefold() not in ready for tag in INSPECTION_TAGS for addr in classified[tag])
+    for tag in INSPECTION_TAGS:
+        classified[tag] = {addr: p for addr, p in classified[tag].items() if addr.casefold() in ready}
+    print(f"  inspection coverage: {len(ready)}/{candidate_count} candidate addresses current; "
+          f"{held} inspection-dependent tag(s) held")
     for t in TAG_PRIORITY:
         print(f"  {t}: {len(classified[t])} address(es)")
     new_count = 0
@@ -455,8 +524,13 @@ def main():
 
     # Expire every permit tag whose property no longer qualifies under the
     # rules above -- only after a complete, successful fetch.
+    # Inspection-derived tags also need complete, nonempty official coverage;
+    # an incomplete snapshot must not clear existing inspection-derived tags.
     if fetched_ok and len(rows) > 0:
         for tag in TAG_PRIORITY:
+            if tag in INSPECTION_TAGS and not complete:
+                print(f"  {tag}: incomplete or empty inspection coverage; expiry skipped")
+                continue
             current = list(classified[tag].keys())
             if current:
                 expire_by_address(conn, tag, current)
@@ -466,7 +540,12 @@ def main():
         print("  fetch failed or empty: permit tag expiry skipped")
 
     rescore_all(conn)
-    log_run(conn, len(rows), new_count, "ok" if fetched_ok else "fetch failed")
+    notes = "fetch failed"
+    if fetched_ok:
+        status = "ok" if complete else "inspection coverage incomplete; inspection expiry held"
+        notes = (f"{status}; {len(ready)}/{candidate_count} candidate addresses current; "
+                 f"{held} inspection-dependent tag(s) held")
+    log_run(conn, len(rows), new_count, notes)
     conn.commit()
     conn.close()
     print(f"Done. {new_count} permit lead(s) upserted.")
