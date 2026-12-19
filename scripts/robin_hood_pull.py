@@ -312,6 +312,81 @@ def contact_creation_metrics(contacts, now, yesterday):
     }
 
 
+def known_owner_qa_contact_metrics(contacts, now, raw_ids):
+    """Split exact, configured QA contacts without altering native CRM totals."""
+    if not isinstance(raw_ids, str) or not raw_ids.strip():
+        return {"status": "not_configured"}
+    try:
+        values = json.loads(raw_ids)
+    except (TypeError, ValueError):
+        return {"status": "invalid_configuration"}
+    if not isinstance(values, list) or not 0 < len(values) <= 500 or any(
+        not isinstance(value, str) or not re.fullmatch(r"[A-Za-z0-9_-]{1,100}", value)
+        for value in values
+    ):
+        return {"status": "invalid_configuration"}
+    qa_ids = set(values)
+    seen, skipped_id = set(), 0
+    raw, known_qa, excluding_known_qa = {}, {}, {}
+    cutoff = now - timedelta(days=30)
+    for contact in contacts:
+        cid = contact.get("id")
+        valid_id = isinstance(cid, str) and re.fullmatch(r"[A-Za-z0-9_-]{1,100}", cid)
+        if valid_id:
+            if cid in seen:
+                return {"status": "duplicate_fetched_contact_ids"}
+            seen.add(cid)
+        value = contact.get("dateAdded")
+        try:
+            created = None if isinstance(value, bool) else parse_dt(value)
+        except (ValueError, OverflowError, OSError):
+            continue
+        if created is None or created.tzinfo is None or not cutoff < created <= now:
+            continue
+        source = contact.get("source")
+        key = source.strip().lower()[:40] if isinstance(source, str) and source.strip() else "unknown"
+        raw[key] = raw.get(key, 0) + 1
+        if not valid_id:
+            skipped_id += 1
+        bucket = known_qa if valid_id and cid in qa_ids else excluding_known_qa
+        bucket[key] = bucket.get(key, 0) + 1
+    if skipped_id:
+        return {"status": "incomplete_fetched_contact_ids", "rows_without_id": skipped_id}
+    return {
+        "status": "ok",
+        "scope": "contact.source in fetched contacts only; not verified customer or conversion counts",
+        "raw_by_source": raw,
+        "known_owner_qa_by_source": known_qa,
+        "excluding_known_owner_qa_by_source": excluding_known_qa,
+        "configured_ids_not_fetched": len(qa_ids - seen),
+    }
+
+
+def read_owner_qa_ids(conn):
+    """Read only the private QA registry; a failure never changes raw counts."""
+    try:
+        with conn:
+            with conn.cursor() as cur:
+                cur.execute("SET TRANSACTION READ ONLY")
+                cur.execute("SET LOCAL statement_timeout = '2500ms'")
+                cur.execute("SELECT contact_id FROM audit_reporting_private.owner_qa_contacts ORDER BY contact_id LIMIT 501")
+                return json.dumps([row[0] for row in cur.fetchall()])
+    except psycopg2.Error:
+        return None
+
+
+def attach_owner_qa_metrics(conn, metrics, provenance):
+    contacts = provenance.get("contact_source_input")
+    if contacts is None:
+        return
+    ids = read_owner_qa_ids(conn)
+    m = (known_owner_qa_contact_metrics(contacts, NOW_ET, ids) if ids is not None
+         else {"status": "private_registry_unavailable"})
+    if m.get("status") == "ok" and m["raw_by_source"] != metrics.get("new_contacts_by_source_30d"):
+        m = {"status": "raw_contact_totals_disagree"}
+    metrics["contact_source_owner_qa_30d"] = m
+
+
 def pull_ghl(provenance=None):
     token, loc = os.environ.get("GHL_TOKEN"), os.environ.get("GHL_LOCATION_ID")
     if not token or not loc:
@@ -322,6 +397,10 @@ def pull_ghl(provenance=None):
     # Contacts
     contacts = ghl_paged("/contacts/", {"locationId": loc, "limit": 100}, "contacts", h)
     m.update(contact_creation_metrics(contacts, NOW_ET, YESTERDAY))
+    if provenance is not None:
+        provenance["contact_source_input"] = [
+            {key: contact.get(key) for key in ("id", "dateAdded", "source")} for contact in contacts
+        ]
 
     # Pipelines + opportunities
     stages, pipeline_names = {}, {}
@@ -749,9 +828,10 @@ def main():
     conn = psycopg2.connect(url)
     conn.autocommit = True
     ensure_table(conn)
-    if "candidate_data" in provenance:
-        for name, ok, metrics, err in results:
-            if name == "ghl" and ok:
+    for name, ok, metrics, err in results:
+        if name == "ghl" and ok:
+            attach_owner_qa_metrics(conn, metrics, provenance)
+            if "candidate_data" in provenance:
                 metrics["opportunity_crawler_provenance_30d"] = crawler_provenance_metrics(
                     conn, provenance["candidate_data"]
                 )
@@ -770,3 +850,4 @@ def main():
 
 if __name__ == "__main__":
     main()
+
