@@ -371,6 +371,22 @@ def inspection_coverage(rows, checks, as_of, today):
     return ready, len(candidates) + int(unknown_address)
 
 
+def format_run_notes(fetched_ok, complete, ready_count, candidate_count, held,
+                     inspections_done=0, checks_needed=False):
+    """Build source_runs.notes so a silent inspection-lookup failure cannot look like ok."""
+    if not fetched_ok:
+        return "fetch failed"
+    if checks_needed and inspections_done == 0:
+        status = "inspections_unreachable"
+    elif complete:
+        status = f"ok (inspections_done:{inspections_done})"
+    else:
+        status = (f"inspection coverage incomplete; inspection expiry held "
+                  f"(inspections_done:{inspections_done})")
+    return (f"{status}; {ready_count}/{candidate_count} candidate addresses current; "
+            f"{held} inspection-dependent tag(s) held")
+
+
 def inspection_candidates(rows, today=None):
     """Open, non-demolition permits old enough that they COULD be stalled."""
     today = today or date.today()
@@ -492,11 +508,15 @@ def main():
     conn.commit()
 
     ready, candidate_count = set(), 0
+    inspections_done = 0
+    checks_needed = False
     if fetched_ok:
         today = date.today()
         candidates = inspection_candidates(rows, today)
         print(f"  {len(candidates)} open permit(s) are old enough to need an inspection check")
-        pi.run_checks(conn, candidates)
+        existing = pi.load_checks(conn)
+        checks_needed = bool(pi.permits_needing_check(candidates, existing))
+        inspections_done = pi.run_checks(conn, candidates)
         checks = pi.load_checks(conn)
         ready, candidate_count = inspection_coverage(
             rows, checks, datetime.now(timezone.utc), today
@@ -540,11 +560,10 @@ def main():
         print("  fetch failed or empty: permit tag expiry skipped")
 
     rescore_all(conn)
-    notes = "fetch failed"
-    if fetched_ok:
-        status = "ok" if complete else "inspection coverage incomplete; inspection expiry held"
-        notes = (f"{status}; {len(ready)}/{candidate_count} candidate addresses current; "
-                 f"{held} inspection-dependent tag(s) held")
+    notes = format_run_notes(
+        fetched_ok, complete, len(ready), candidate_count, held,
+        inspections_done=inspections_done, checks_needed=checks_needed,
+    )
     log_run(conn, len(rows), new_count, notes)
     conn.commit()
     conn.close()

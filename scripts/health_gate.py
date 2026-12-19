@@ -14,6 +14,7 @@ Checks (each one is a real failure seen before, or a source going silent):
   3. Probate is not stuck: the "found cases but saved no estates" pattern
      (empty county pages counted as cases) three nights running.
   4. The call-list export files were written in the last 30 hours.
+  5. City permit inspection checks are not more than 10 days stale.
 Read-only: it never changes a lead.
 """
 import os
@@ -74,6 +75,24 @@ def check(conn):
             cur.execute("select %s < now() - interval '30 hours'", (row[0],))
             if cur.fetchone()[0]:
                 problems.append("The call lists were not rewritten in the last 30 hours.")
+
+        try:
+            cur.execute("select max(checked_at) from permit_inspection_checks")
+            latest = cur.fetchone()[0]
+        except Exception:
+            conn.rollback()
+            latest = None
+            problems.append("City permit inspection checks could not be read.")
+        else:
+            if latest is None:
+                problems.append("City permit inspection checks have never been recorded.")
+            else:
+                cur.execute("select %s < now() - interval '10 days'", (latest,))
+                if cur.fetchone()[0]:
+                    problems.append(
+                        "City permit inspection checks are more than 10 days stale "
+                        f"(newest check {latest.isoformat()})."
+                    )
     return problems
 
 
