@@ -333,7 +333,8 @@ class GHL:
                 if mt and "CALL" not in mt:
                     continue  # asked for calls only; skip anything else GHL sends back
                 call = ((x.get("meta") or {}).get("call") or {})
-                out.append({"direction": x.get("direction") or "outbound",
+                out.append({"id": x.get("id"),  # v3: unique call event ID for dedupe
+                            "direction": x.get("direction") or "outbound",
                             "status": call.get("status") or x.get("status") or "",
                             "duration": call.get("duration") or 0,
                             "date": x.get("dateAdded")})
@@ -394,6 +395,8 @@ def ensure_tables(conn):
         cur.execute("alter table morbius_runs enable row level security")
         cur.execute("alter table leads add column if not exists story text")
         cur.execute("alter table morbius_contacts add column if not exists deleted_tags text[]")
+        cur.execute("alter table morbius_contacts add column if not exists deleted_in_ghl boolean default false")
+        cur.execute("alter table morbius_contacts add column if not exists deleted_in_ghl_at timestamptz")
         # 2026-11-12 (phone_grade.py): phone details, litigator / deceased flags, every name traced,
         # and where a lead stands after every number failed ('idicore search' / 'unreachable')
         for col, typ in (("phone_meta", "jsonb"), ("litigator", "boolean"), ("trace_deceased", "boolean"),
@@ -672,7 +675,51 @@ def nice_name(n):
     return n.title()
 
 
+def stale_age_bucket(days):
+    """Reporting only: list age bucket. Never written as a GHL tag."""
+    if days >= 60:
+        return "stale_60d_plus"
+    if days >= 30:
+        return "stale_30_59d"
+    if days >= 14:
+        return "aging_14_29d"
+    return "fresh_lt_14d"
+
+
+def seller_intent_score(flow_summary=None):
+    """Seller willingness from verified human signals only, never age or distress.
+    Returns (score_or_none, status_label). Missing outcomes are NOT GRADED."""
+    if not flow_summary:
+        return None, "NOT_GRADED"
+    if flow_summary.get("past_offer"):
+        return 90, "offer_stage"
+    if flow_summary.get("seller_intent") == 2:
+        return 75, "qualified_stage_move"
+    if flow_summary.get("talked"):
+        return 45, "human_conversation"
+    if flow_summary.get("worked"):
+        return 0, "attempted_no_positive_signal"
+    return None, "NOT_GRADED"
+
+
+def split_lead_scores(lead, raw, flow_summary=None):
+    """Three independent scores: record_confidence, seller_intent, stale_age. Reporting only."""
+    rec_conf, rec_why = confidence(lead, raw)
+    intent_val, intent_status = seller_intent_score(flow_summary)
+    age_days = days_on_list(lead)
+    return {
+        "record_confidence": rec_conf,
+        "record_confidence_note": rec_why,
+        "seller_intent": intent_val,
+        "seller_intent_status": intent_status,
+        "stale_age_days": age_days,
+        "stale_age_bucket": stale_age_bucket(age_days),
+    }
+
+
 def heat_tag(days):
+    """Unchanged (backward compatible): GHL heat tag warm/hot/very hot, None under 30 days.
+    Days on list is stale age, not seller willingness; use split_lead_scores for reporting."""
     if days >= 90:
         return "very hot"
     if days >= 60:
@@ -1154,7 +1201,9 @@ def main():
     activity = {}  # ghl contact id -> summary
     for lid, m in mapped.items():
         cid = m.get("ghl_contact_id")
-        if not cid or m.get("deleted_at") or cid in activity:
+        # v3: contacts flagged deleted_in_ghl (card no longer exists in GHL) are kept but
+        # excluded from every active follow-up count and grade.
+        if not cid or m.get("deleted_at") or m.get("deleted_in_ghl") or cid in activity:
             continue
         try:
             contact = api.get_contact(cid)
@@ -1205,9 +1254,18 @@ def main():
             # 2026-11-14 (Tala): she hand-dials from her own phone, so those calls never reach GHL's
             # call log. A Call Result or Last Called on the card, or a number she deleted from it,
             # means she worked this lead -- count it toward the next release.
-            if (str(cf_.get("call result") or "").strip() or str(cf_.get("call outcome") or "").strip()
-                    or cf_.get("last called") or gone_):
-                s["worked"] = True
+            # v3 (Vladimir, Dec 25 2026): a filled Call Result / Call Outcome / Last Called, or a
+            # number she deleted, is NOT proof of a human call. If that is the only evidence, the
+            # lead is "field_only_unverified": not worked, and it does not clear overdue.
+            field_evidence_ = bool(str(cf_.get("call result") or "").strip() or str(cf_.get("call outcome") or "").strip()
+                                   or cf_.get("last called") or gone_)
+            if s.get("worked"):
+                s["worked_status"] = s.get("worked_status") or "worked"
+            elif field_evidence_:
+                s["worked_status"] = "field_only_unverified"
+            else:
+                s["worked_status"] = s.get("worked_status") or "not_worked"
+            s["worked"] = bool(s.get("worked"))
             # 2026-11-17 (Tala): exact "calls today" = crawler cards whose Last Called is today (Eastern)
             if _is_today_et(cf_.get("last called")):
                 c["calls_today"] = c.get("calls_today", 0) + 1

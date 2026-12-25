@@ -185,6 +185,91 @@ def parse_dt(v):
         return None
 
 
+
+# ---------------------------------------------------------------------------
+# Isolated quality fix v2 (Dec 25, 2026) -- NOT DEPLOYED. Review copy only.
+# Note classification: body pattern + author metadata. A userId alone never
+# makes a note human, because bots act through Tala's GHL login.
+# ---------------------------------------------------------------------------
+TALA_USER_ID = "U4YQULwmXGlWgvc3Gr0p"
+_HTML_TAG_RE = re.compile(r"<[^>]+>")
+_WORKFLOW_DISP_RE = re.compile(r"^Last call result today:\s*(.*?)\s*(?:\|\s*)?(?:Working numbers:|$)", re.I | re.S)
+
+_BOT_BODY_PATTERNS = [
+    ("agent_signature", re.compile(r"\b(Morbius|Leon|Edwin|Robin Hood|Flo Rida|Alfred)\b", re.I)),
+    ("logged_by", re.compile(r"\blogged by\b|\bnight run\b|\bnightly\b", re.I)),
+    ("sms_blast", re.compile(r"SMS BLAST|\bblast\b", re.I)),
+    ("their_story_backfill", re.compile(r"Here'?s the stitch|Their Story", re.I)),
+    ("workflow_text", re.compile(r"\bworkflow\b|Opted out\. DND turned on|Removed from this card|Missed inbound call", re.I)),
+    ("system_maintenance", re.compile(r"Inbox Cleanup|from backup|were merged into|Bad Number cleanup|Phone Fix|Line check|Tracerfy|county check|Probate filed|taken off the call lists|tagged (skiptrace|unverified|called-before)|Never-call number", re.I)),
+    ("voice_ai", re.compile(r"AI Call with", re.I)),
+    ("bot_iso_timestamp", re.compile(r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}")),
+    ("call_log_mirror", re.compile(r"^(Outbound call|Call \d{4}-\d{2}-\d{2}:|Manual Calls)", re.I)),
+]
+_AUTOMATED_SOURCES = {"INTEGRATION", "WORKFLOW", "WORKFLOW_NEW", "VOICE_AI", "API", "PUBLIC_API"}
+_AUTOMATED_CHANNELS = {"OAUTH", "ISTIO_MESH", "API"}
+
+
+def _note_body(note):
+    raw = _HTML_TAG_RE.sub(" ", str(note.get("bodyText") or note.get("body") or ""))
+    return " ".join(raw.split()).strip()
+
+
+def classify_note(note):
+    """-> (kind, reason).
+    kind:
+      human_tala       Tala's own hand-typed note / call disposition (WEB_USER by Tala, no bot pattern)
+      tala_disp_mirror workflow copy of the dialer Call Result she entered (not a separate touch)
+      automated        anything written by a workflow, bot, integration, API or AI
+    KNOWN LIMIT (accepted by Vladimir, Dec 25 2026): production reads notes via
+    GET /contacts/{id}/notes, which returns userId but no createdBy. Without createdBy.source,
+    Tala's own hand-typed notes fall to rule 5 and are treated as automated. That undercounts
+    her notes and never overcounts bot notes. Acceptable until notes carry author metadata.
+
+    Rules, in order:
+      1. createdBy.source/channel shows integration, workflow, API or voice AI -> automated
+         (unless it is the "Last call result today:" mirror, see 3).
+      2. Body matches a bot pattern (signature, template, SMS BLAST, Their Story, bot timestamp) -> automated,
+         even if the note carries Tala's userId.
+      3. Body starts "Last call result today:" -> tala_disp_mirror.
+      4. createdBy.source == WEB_USER and user == Tala and no bot pattern -> human_tala.
+      5. Anything else (unknown author, other user, userId only) -> automated (uncertain = not human)."""
+    if not isinstance(note, dict):
+        return "automated", "not_a_note"
+    cb = note.get("createdBy") or {}
+    src = str(cb.get("source") or note.get("source") or "").upper()
+    chan = str(cb.get("channel") or "").upper()
+    uid = cb.get("userId") or note.get("userId") or note.get("user_id")
+    body = _note_body(note)
+    automated_author = src in _AUTOMATED_SOURCES or chan in _AUTOMATED_CHANNELS
+    if _WORKFLOW_DISP_RE.match(body):
+        return "tala_disp_mirror", "workflow_call_result_mirror"
+    for name, rx in _BOT_BODY_PATTERNS:
+        if rx.search(body):
+            return "automated", ("bot_body:" if not automated_author else (src or chan) + ":") + name
+    if automated_author:
+        return "automated", (src or chan) + ":automated_author"
+    if src == "WEB_USER" and uid == TALA_USER_ID:
+        return "human_tala", "web_user_tala_hand_typed"
+    if not src and uid == TALA_USER_ID:
+        return "automated", "userid_only_no_source_uncertain"
+    return "automated", "unknown_author"
+
+
+def classify_note_kind(note):
+    return classify_note(note)[0]
+
+
+def workflow_disp_value(note):
+    m = _WORKFLOW_DISP_RE.match(_note_body(note))
+    if not m:
+        return ""
+    val = (m.group(1) or "").strip(" |")
+    if not val or re.match(r"^Old card numbers only", val, re.I) or re.match(r"^All of the numbers", val, re.I):
+        return ""
+    return val
+
+
 def summarize(contact, opps, notes, calls, offer_stage_ids, first_stage_id, confidence=0, call_attempts=0):
     """One GHL contact -> what Morbius needs to know about Tala's follow-up.
     calls: list of dicts {direction, status, duration, date} (outbound call log).
@@ -199,33 +284,83 @@ def summarize(contact, opps, notes, calls, offer_stage_ids, first_stage_id, conf
                 for o in opps)
     touches, no_ans, talked = [], 0, bool(tags & TALKED_TAGS)
     out_calls = [c for c in calls if (c.get("direction") or "outbound") == "outbound"]
+    # v2: dedupe outbound calls by unique event ID (kept from v1)
+    seen_call_ids = set()
+    unique_out_calls = []
     for c in out_calls:
+        eid = c.get("id") or f"{c.get('date')}|{c.get('status')}|{c.get('duration')}"
+        if eid in seen_call_ids:
+            continue
+        seen_call_ids.add(eid)
+        unique_out_calls.append(c)
+
+    call_days = set()
+    for c in unique_out_calls:
         d = parse_dt(c.get("date"))
         if d:
             touches.append(d)
+            call_days.add(d.date().isoformat())
         st = (c.get("status") or "").strip().lower()
         dur = c.get("duration") or 0
         if st in NO_ANSWER_STATUSES:
             no_ans += 1
         elif st in ("completed", "answered", "in-progress") and dur >= TALKED_SECONDS:
             talked = True
+
+    human_notes_cnt = 0
+    disp_fallback_cnt = 0
+    automated_notes_ignored = 0
     for n in notes:
+        kind = classify_note_kind(n)
         d = parse_dt(n.get("dateAdded") or n.get("createdAt"))
+        if kind == "human_tala":
+            human_notes_cnt += 1
+        elif kind == "tala_disp_mirror" and workflow_disp_value(n) and not (d and d.date().isoformat() in call_days):
+            # her dialer disposition, copied by a workflow, on a day with no GHL call event
+            # (she hand-dials from her own phone): counts once as her disposition
+            disp_fallback_cnt += 1
+        else:
+            automated_notes_ignored += 1
+            continue
         if d:
             touches.append(d)
-        if NO_ANSWER_NOTE.match(n.get("body") or ""):
+        if NO_ANSWER_NOTE.match(_note_body(n)):
             no_ans += 1
+
     for o in opps:
         d = parse_dt(o.get("lastStageChangeAt") or o.get("lastStatusChangeAt"))
         if d and moved:
             touches.append(d)
-    attempts = max(len(out_calls) + len(notes), int(call_attempts or 0))
+
+    verified_human_events = len(unique_out_calls) + human_notes_cnt + disp_fallback_cnt
+    attempts = max(verified_human_events, int(call_attempts or 0))
     if not talked:
-        # never reached: every dialer attempt so far was a no-answer
         no_ans = max(no_ans, int(call_attempts or 0))
-    return dict(worked=moved or bool(notes) or attempts > 0, open=open_card, past_offer=past_offer, dnc=dnc,
-                talked=talked, nurture=NURTURE_TAG in tags, hot=int(confidence or 0) >= 100,
-                attempts=attempts, no_answers=no_ans, last_touch=max(touches) if touches else None)
+    seller_intent = 2 if moved else (1 if talked else 0)
+    return dict(
+        # v3 (Vladimir, Dec 25 2026): worked ONLY from unique human call event IDs or a real
+        # pipeline stage move. Notes (even Tala's) and the dialer "Call attempts" field add to
+        # attempts but never make a lead worked.
+        worked=moved or len(unique_out_calls) > 0,
+        worked_status=("worked_by_stage_move" if moved else
+                       "worked_by_call" if unique_out_calls else
+                       "notes_only_unverified" if (human_notes_cnt or disp_fallback_cnt) else
+                       "not_worked"),
+        open=open_card,
+        past_offer=past_offer,
+        dnc=dnc,
+        talked=talked,
+        nurture=NURTURE_TAG in tags,
+        hot=int(confidence or 0) >= 100,
+        attempts=attempts,
+        no_answers=no_ans,
+        last_touch=max(touches) if touches else None,
+        unique_calls=len(unique_out_calls),
+        human_notes=human_notes_cnt,
+        disposition_fallbacks=disp_fallback_cnt,
+        automated_notes_ignored=automated_notes_ignored,
+        seller_intent=seller_intent,
+    )
 
 
 def is_behind(s, added_at, now):
